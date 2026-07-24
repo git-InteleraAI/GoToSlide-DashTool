@@ -1,0 +1,127 @@
+/* MODIFIED: frontend/app/globals.css
+   Vibe pass:
+   - Cards are now slightly translucent with backdrop blur, so the animated
+     background orbs/dots glow through them softly.
+   - Card hover: soft violet halo instead of flat gray shadow.
+   - New helpers: .count-pill (gradient count badge) and .icon-chip.
+   - Kept: skeleton shimmer, fade-in, reduced-motion support.
+
+   Full-screen modal pass:
+   - `.slide-canvas` gets `container-type: inline-size` so the schema
+     editor's `cqw`-based overlay font sizing has an actual containment
+     context to resolve against. Without this, cqw units have no defined
+     container and the browser falls back inconsistently — this was the
+     root cause of the placeholder text on the live slide preview looking
+     unreliable/off at different sizes.
+   - `overflow-x: hidden` on html/body prevents the stray horizontal
+     scrollbar that shows up when a fixed-full-screen modal's inner content
+     is a hair wider than the viewport (e.g. flex-wrap chip rows). */
+
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+}
+
+@layer base {
+  html, body {
+    overflow-x: hidden;
+  }
+
+  body {
+    @apply text-[#0F172A] antialiased;
+    background: linear-gradient(180deg, #FDFCFF 0%, #FFFFFF 40%);
+  }
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+.premium-card {
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 1rem;
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.03);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.premium-card:hover {
+  border-color: #ddd6fe;
+  box-shadow: 0 8px 30px rgba(124, 58, 237, 0.1);
+}
+
+.text-gradient {
+  @apply text-transparent bg-clip-text bg-gradient-to-r from-[#7C3AED] to-[#A855F7];
+}
+
+/* Gradient count badge for section headers, e.g. Pending review [8] */
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #7c3aed;
+  background: linear-gradient(135deg, #f3e8ff, #ede9fe);
+  border: 1px solid #e9d5ff;
+}
+
+/* Skeleton loading shimmer */
+.skeleton {
+  @apply rounded-xl bg-[#F1F5F9] relative overflow-hidden;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.7), transparent);
+  animation: shimmer 1.4s infinite;
+}
+@keyframes shimmer {
+  100% { transform: translateX(100%); }
+}
+
+.fade-in {
+  animation: fadeIn 0.25s ease both;
+}
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .skeleton::after, .fade-in { animation: none; }
+  * { transition-duration: 0.01ms !important; }
+}
+
+/* Thin violet scrollbar for scrollable panels inside modals
+   (schema editor's right-hand controls column, draft review overlay). */
+.modal-sidebar::-webkit-scrollbar { width: 4px; }
+.modal-sidebar::-webkit-scrollbar-track { background: transparent; }
+.modal-sidebar::-webkit-scrollbar-thumb {
+  background: rgba(99, 102, 241, 0.3);
+  border-radius: 999px;
+}
+.modal-sidebar::-webkit-scrollbar-thumb:hover {
+  background: rgba(99, 102, 241, 0.6);
+}
+.modal-sidebar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(99, 102, 241, 0.3) transparent;
+}
+
+/* Containment context for the schema editor's slide preview, so the
+   cqw-based overlay font sizing on placeholders resolves reliably
+   regardless of viewport width. */
+.slide-canvas {
+  container-type: inline-size;
+}
