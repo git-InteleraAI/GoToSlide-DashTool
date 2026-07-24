@@ -14,7 +14,7 @@ import {
 
 // TEMP: swapped in for review-mode testing. To go back to the customer flow,
 // swap this import + the usage further down back to TemplatePreviewModal.
-import TemplateSchemaEditorModal from '@/components/admin/review/TemplateSchemaEditorModal';
+import TemplateSchemaEditorModal from '@/components/TemplateSchemaEditorModal.jsx';
 
 // NOTE: these two import paths replace the old '@/lib/supabase' and
 // '@/context/AuthContext' — those were pointing at files that don't exist in
