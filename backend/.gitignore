@@ -1,3 +1,7 @@
-#local env files
+node_modules/
 .env
-node_modules
+.env.*
+tmp/
+previews/
+*.log
+.DS_Store
