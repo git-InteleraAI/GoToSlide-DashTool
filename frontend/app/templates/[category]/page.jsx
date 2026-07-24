@@ -12,15 +12,22 @@ import {
   ChevronRight as FlowIcon, Circle,
 } from 'lucide-react';
 
-import TemplateCard from '@/components/home/TemplateCard';
 // TEMP: swapped in for review-mode testing. To go back to the customer flow,
 // swap this import + the usage further down back to TemplatePreviewModal.
 import TemplateSchemaEditorModal from '@/components/admin/review/TemplateSchemaEditorModal';
-import AuthPromptModal from '@/components/auth/AuthPromptModal';
-import CategoryTransition from '@/components/home/CategoryTransition';
-import { supabase } from '@/lib/supabase';
-import { useAuth } from '@/context/AuthContext';
-import { getTableForCategory } from '@/lib/categoryTables';
+
+// NOTE: these two import paths replace the old '@/lib/supabase' and
+// '@/context/AuthContext' — those were pointing at files that don't exist in
+// this repo. createClient()/useAuth() below are the working equivalents.
+import { createClient } from '@/lib/supabase/client';
+import { useAuth } from '@/lib/useAuth';
+
+// NOTE: '@/lib/categoryTables' (getTableForCategory) is a BACKEND-ONLY
+// CommonJS module (backend/src/config/categoryTables.js) — it can't be
+// imported from the frontend, which is why it 404'd on Vercel. Its mapping
+// is an identity map (every category name IS its Supabase table name), so
+// we just use `categorySlug` directly wherever getTableForCategory(...)
+// was previously called.
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -198,6 +205,7 @@ export default function CategoryPage() {
   const meta = CATEGORY_META[categorySlug];
 
   const { user } = useAuth();
+  const supabase = createClient();
 
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -208,18 +216,15 @@ export default function CategoryPage() {
   const [introTimeDone, setIntroTimeDone] = useState(false);
 
   // Persists the reviewer's schema draft back onto the template's row in its
-  // category table (Timeline, Funnel, etc — see categoryTables.js).
+  // category table (Timeline, Funnel, etc). The Supabase table name is
+  // always identical to the category name itself (identity map), so
+  // categorySlug is used directly instead of a lookup helper.
   const handleSaveSchema = async (template, schemaPayload, submitForReview) => {
-    const tableName = getTableForCategory(categorySlug);
-    if (!tableName) {
-      throw new Error(`No table mapped for category "${categorySlug}"`);
-    }
-
     const updates = { schema: schemaPayload };
     // If/when you add a QA-state column separate from admin approval state,
     // set it here, e.g.: updates.qa_status = submitForReview ? 'pending_approval' : 'draft';
 
-    const { error } = await supabase.from(tableName).update(updates).eq('id', template.id);
+    const { error } = await supabase.from(categorySlug).update(updates).eq('id', template.id);
     if (error) throw error;
   };
 
@@ -228,17 +233,8 @@ export default function CategoryPage() {
     setLoading(true);
     setCurrentPage(1);
 
-    const tableName = getTableForCategory(categorySlug);
-
-    if (!tableName) {
-      console.error('No table found for category:', categorySlug);
-      setTemplates([]);
-      setLoading(false);
-      return;
-    }
-
     supabase
-      .from(tableName)
+      .from(categorySlug)
       .select('*')
       .order('created_at', { ascending: false })
       .then(({ data, error }) => {
@@ -246,7 +242,7 @@ export default function CategoryPage() {
         setTemplates(data || []);
         setLoading(false);
       });
-  }, [categorySlug, meta]);
+  }, [categorySlug, meta, supabase]);
 
   useEffect(() => {
     setIntroTimeDone(false);
