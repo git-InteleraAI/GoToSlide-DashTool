@@ -3,7 +3,7 @@
 # and LibreOffice (soffice) as child processes — Render's default Node
 # buildpack doesn't have either installed, so we build our own image.
 
-FROM node:20-bullseye
+FROM node:22-bullseye
 
 # System deps: python3 for detect_placeholders.py / generate_preview.py,
 # libreoffice for slide -> preview rendering, poppler-utils for pdftoppm.
