@@ -8,6 +8,13 @@
 //  - /api/templates mounted with requireAuth (detect placeholders,
 //    generate previews, save/fetch schema drafts).
 //  - JSON body limit raised to 300kb (schema drafts are bigger than 50kb).
+//  - CORS origin matching now strips trailing slashes on both sides before
+//    comparing, so a stray "/" at the end of FRONTEND_URL in Render's env
+//    vars (or in the browser's Origin header) can't silently break every
+//    request. Root cause of the "blocked by CORS policy" error you hit —
+//    FRONTEND_URL was saved as ".../vercel.app/" with a trailing slash,
+//    which never equals the browser's Origin header (".../vercel.app",
+//    no slash) under exact string match.
 
 const express = require("express");
 const cors = require("cors");
@@ -29,14 +36,23 @@ app.set("trust proxy", 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.disable("x-powered-by");
 
+// Strip any trailing slash from each configured origin so a stray "/" in
+// Render's env var UI (easy to add by accident) can't silently break CORS
+// for everyone. Browsers never send a trailing slash in the Origin header,
+// so without this, an exact-match comparison would always fail.
+const stripTrailingSlash = (s) => s.replace(/\/+$/, "");
+
 const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:3000")
   .split(",")
-  .map((s) => s.trim());
+  .map((s) => stripTrailingSlash(s.trim()))
+  .filter(Boolean);
 
 app.use(
   cors({
     origin: (origin, cb) => {
-      if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+      if (!origin) return cb(null, true);
+      const normalized = stripTrailingSlash(origin);
+      if (allowedOrigins.includes(normalized)) return cb(null, true);
       cb(new Error("Not allowed by CORS"));
     },
     methods: ["GET", "POST"],
