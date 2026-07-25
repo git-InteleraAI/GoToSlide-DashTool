@@ -26,7 +26,7 @@ RUN npm install --omit=dev
 
 # Install Python deps
 COPY scripts/requirements.txt ./scripts/requirements.txt
-RUN pip3 install --no-cache-dir --break-system-packages -r scripts/requirements.txt
+RUN pip3 install --no-cache-dir -r scripts/requirements.txt
 
 # Now copy the rest of the app
 COPY . .
