@@ -4,6 +4,10 @@ import os
 import re
 import uuid
 import time
+import glob
+import shutil
+import platform
+import subprocess
 import itertools
 from pptx import Presentation
 from pptx.oxml.ns import qn
@@ -315,6 +319,99 @@ def export_slides_with_powerpoint(pptx_path, output_dir, file_id, slide_width_em
     return img_files
 
 
+def export_slides_with_libreoffice(pptx_path, output_dir, file_id, slide_width_emu, slide_height_emu, target_long_edge_px=1920):
+    """
+    Linux/Mac equivalent of export_slides_with_powerpoint(). No PowerPoint
+    or comtypes available on Render's container, so this drives LibreOffice
+    headless instead: pptx -> pdf, then pdf -> one PNG per page via
+    pdftoppm. Same aspect-ratio-preserving sizing as the Windows path, so
+    the percentage-based placeholder overlays detect_placeholders.py
+    produces stay aligned with the actual exported image regardless of
+    which path rendered it.
+
+    Requirements: SOFFICE_BIN and PDFTOPPM_BIN must point at real
+    executables (already installed in the Dockerfile via `libreoffice` and
+    `poppler-utils`; defaults below assume both are on PATH).
+    """
+    soffice_bin = os.environ.get("SOFFICE_BIN", "soffice")
+    pdftoppm_bin = os.environ.get("PDFTOPPM_BIN", "pdftoppm")
+
+    aspect_ratio = slide_width_emu / slide_height_emu
+    if aspect_ratio >= 1:
+        width_px = target_long_edge_px
+        height_px = round(target_long_edge_px / aspect_ratio)
+    else:
+        height_px = target_long_edge_px
+        width_px = round(target_long_edge_px * aspect_ratio)
+
+    # 1) pptx -> pdf. LibreOffice writes <basename>.pdf into --outdir using
+    # the input file's own basename, so we can't choose the pdf's name
+    # directly - just read it back out afterward.
+    convert_result = subprocess.run(
+        [
+            soffice_bin,
+            "--headless",
+            "--norestore",
+            "--convert-to", "pdf",
+            "--outdir", output_dir,
+            pptx_path,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if convert_result.returncode != 0:
+        raise RuntimeError(
+            f"LibreOffice pptx->pdf conversion failed: "
+            f"{convert_result.stderr.strip() or convert_result.stdout.strip()}"
+        )
+
+    pdf_name = os.path.splitext(os.path.basename(pptx_path))[0] + ".pdf"
+    pdf_path = os.path.join(output_dir, pdf_name)
+    if not os.path.exists(pdf_path):
+        raise RuntimeError(f"LibreOffice did not produce expected pdf: {pdf_path}")
+
+    # 2) pdf -> one png per page. Use a throwaway prefix so pdftoppm's own
+    # page-numbering scheme (which zero-pads inconsistently depending on
+    # page count) never has to match our f"{file_id}_slide{idx}.png"
+    # naming directly - we rename after, in sorted page order instead.
+    raw_prefix = os.path.join(output_dir, f"{file_id}_raw")
+    toppm_result = subprocess.run(
+        [
+            pdftoppm_bin,
+            "-png",
+            "-scale-to-x", str(width_px),
+            "-scale-to-y", str(height_px),
+            pdf_path,
+            raw_prefix,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if toppm_result.returncode != 0:
+        raise RuntimeError(
+            f"pdftoppm pdf->png conversion failed: "
+            f"{toppm_result.stderr.strip() or toppm_result.stdout.strip()}"
+        )
+
+    raw_pages = sorted(glob.glob(f"{raw_prefix}-*.png"))
+    if not raw_pages:
+        raise RuntimeError("pdftoppm produced no page images")
+
+    img_files = []
+    for idx, raw_page_path in enumerate(raw_pages, start=1):
+        target = f"{file_id}_slide{idx}.png"
+        target_path = os.path.join(output_dir, target)
+        shutil.move(raw_page_path, target_path)
+        img_files.append(target)
+
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+
+    return img_files
+
+
 def main():
     try:
         # Invoked by backend/src/routes/templates.js as:
@@ -346,12 +443,15 @@ def main():
         # COM automation requires this thread's apartment to be initialized.
         # Harmless no-op if already initialized (e.g. main thread on some
         # Python/pywin32 setups); required if this script is invoked from a
-        # worker thread rather than as its own process.
-        try:
-            import pythoncom
-            pythoncom.CoInitialize()
-        except ImportError:
-            pass
+        # worker thread rather than as its own process. Windows-only - on
+        # Linux there's no COM and no pythoncom, and the LibreOffice export
+        # path below doesn't need it.
+        if platform.system() == "Windows":
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+            except ImportError:
+                pass
 
         prs = Presentation(local_path)
         slide_width_emu = prs.slide_width
@@ -372,10 +472,16 @@ def main():
         # uses for its percentage math, so the export canvas and the overlay
         # coordinate space always agree - no separate "guess the aspect
         # ratio" logic living in two different scripts.
-        img_files = export_slides_with_powerpoint(
-            out_pptx_path, output_dir, file_id, slide_width_emu, slide_height_emu
-        )
-        sys.stderr.write(f"Exported {len(img_files)} slide image(s) via PowerPoint COM\n")
+        if platform.system() == "Windows":
+            img_files = export_slides_with_powerpoint(
+                out_pptx_path, output_dir, file_id, slide_width_emu, slide_height_emu
+            )
+            sys.stderr.write(f"Exported {len(img_files)} slide image(s) via PowerPoint COM\n")
+        else:
+            img_files = export_slides_with_libreoffice(
+                out_pptx_path, output_dir, file_id, slide_width_emu, slide_height_emu
+            )
+            sys.stderr.write(f"Exported {len(img_files)} slide image(s) via LibreOffice\n")
 
         if not img_files:
             raise RuntimeError("No slide images were produced")
