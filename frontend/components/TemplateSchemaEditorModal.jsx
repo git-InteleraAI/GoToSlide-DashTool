@@ -30,7 +30,10 @@ import { detectPlaceholders as apiDetectPlaceholders, generateTaskPreview, fetch
 //      slide, check its box once it visually fits -> gets added to
 //      tested_sizes.
 //   6. Bold/Italic/Underline are real checkboxes, recording pass/fail state
-//   7. "Save schema draft" / "Submit for approval" call onSaveSchema(...)
+//   7. "Review" saves the draft and opens a read-only summary overlay. From
+//      there the reviewer either goes "Back to edit" or hits "Continue &
+//      submit metadata" — that overlay is now the ONLY path to submission,
+//      so there's exactly one way to submit, not two.
 //
 // Layout notes (full-screen pass):
 //   - Modal is `fixed inset-0` (already full viewport) but the right panel
@@ -65,6 +68,19 @@ import { detectPlaceholders as apiDetectPlaceholders, generateTaskPreview, fetch
 //     schema payload (handleSave only reads schemaDraft), and reviewers
 //     can still edit or "Clear" it per placeholder like any other typed
 //     sample text.
+//
+// Step persistence (survives a hard refresh):
+//   - `step` ('preview' | 'reviewPreview' | 'deckCheck' | 'metadata') is
+//     mirrored into sessionStorage under a per-task key, so refreshing the
+//     page while sitting on e.g. the metadata screen re-opens on that same
+//     screen instead of snapping back to step 1. This ONLY restores which
+//     screen inside the modal is showing — the parent page (contributor/
+//     admin dashboard) is responsible for remembering *which task* to
+//     re-open the modal with at all (see contributor/page.jsx's ?task=
+//     URL param); this component has no way to know that on its own.
+//   - The saved step is cleared once a schema is actually submitted, and
+//     whenever the modal is closed, so a stale mid-flow step never lingers
+//     for a task that's done or was abandoned.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const MAX_FONT_SIZE = 20;
@@ -80,6 +96,39 @@ const FONT_SIZE_PRESETS = {
   label: [14, 12, 10, 8],
   default: [16, 14, 12, 10],
 };
+
+// sessionStorage key helper — one entry per task so switching tasks (or a
+// stale entry from a previous session) never bleeds into another task's
+// restored step.
+const STEP_STORAGE_PREFIX = 'schemaEditorStep:';
+
+function readStoredStep(fileId) {
+  if (typeof window === 'undefined' || !fileId) return null;
+  try {
+    return sessionStorage.getItem(`${STEP_STORAGE_PREFIX}${fileId}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredStep(fileId, step) {
+  if (typeof window === 'undefined' || !fileId) return;
+  try {
+    sessionStorage.setItem(`${STEP_STORAGE_PREFIX}${fileId}`, step);
+  } catch {
+    // sessionStorage unavailable (private mode, quota, etc.) — non-fatal,
+    // refresh-restore just won't work this time.
+  }
+}
+
+function clearStoredStep(fileId) {
+  if (typeof window === 'undefined' || !fileId) return;
+  try {
+    sessionStorage.removeItem(`${STEP_STORAGE_PREFIX}${fileId}`);
+  } catch {
+    // no-op
+  }
+}
 
 // Extracts a raw Google Drive file ID from either a bare ID (as fileId
 // sometimes already is) or a Drive/Slides link — mirrors the backend's
@@ -400,7 +449,15 @@ export default function TemplateSchemaEditorModal({
   //                    already-uploaded cover image, shown before
   //                    slide+metadata — mirrors 'preview' but nothing to pick.
   // 'metadata'      -> the existing two-column placeholder editor.
-  const [step, setStep] = useState(reviewMode ? 'reviewPreview' : 'preview');
+  //
+  // Initialized from sessionStorage (per task.fileId) so a hard refresh
+  // while on e.g. 'metadata' re-opens there instead of resetting to step 1.
+  // Falls back to the normal default when nothing's stored yet (first-ever
+  // open of this task).
+  const [step, setStep] = useState(() => {
+    const stored = readStoredStep(task?.fileId);
+    return stored || (reviewMode ? 'reviewPreview' : 'preview');
+  });
 
   // schemaDraft[ph] = { color, is_bold, is_italic, is_underline, tested_styles,
   //                     font_family, recommended_font_size, tested_sizes: [],
@@ -412,7 +469,7 @@ export default function TemplateSchemaEditorModal({
   const [pickError, setPickError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
-  const [draftReview, setDraftReview] = useState(null); // snapshot of schemaDraft shown for review right after "Save draft", before approval
+  const [draftReview, setDraftReview] = useState(null); // snapshot of schemaDraft shown for review right after "Review", before approval
 
   // ── Admin QA mode: approve/reject state ──────────────────────────────────
   const [reviewActing, setReviewActing] = useState(null); // null | "approve" | "reject"
@@ -423,6 +480,13 @@ export default function TemplateSchemaEditorModal({
   const [draftFetchError, setDraftFetchError] = useState(''); // set only on a genuine fetch failure, distinct from "nothing submitted"
 
   const canvasCacheRef = useRef({}); // url -> offscreen canvas with pixels drawn, so we don't redraw every click
+
+  // Tracks the previous task's fileId across renders so the detect effect
+  // can tell "the task actually changed" apart from "this is the first
+  // mount of the same task after a refresh" — only the former should reset
+  // `step` back to its default; the latter should leave a restored step
+  // alone.
+  const prevFileIdRef = useRef(null);
 
   // ── Portal mount flag ─────────────────────────────────────────────────────
   // The modal is rendered via createPortal straight into document.body (see
@@ -455,6 +519,14 @@ export default function TemplateSchemaEditorModal({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [onClose, activeColorPickPh]);
 
+  // ── Persist the current step for this task ───────────────────────────────
+  // Runs on every step change so sessionStorage always reflects where the
+  // reviewer currently is — that's what a refresh reads back on remount.
+  useEffect(() => {
+    if (!task?.fileId) return;
+    writeStoredStep(task.fileId, step);
+  }, [step, task?.fileId]);
+
   // ── Detect placeholders + build initial schema draft ─────────────────────
   useEffect(() => {
     setDetectedPlaceholders([]);
@@ -467,11 +539,24 @@ export default function TemplateSchemaEditorModal({
     setHasExistingDraft(false);
     setDraftFetchError('');
 
+    // Only reset to the default step when the task actually changed (e.g.
+    // the reviewer closed this task and opened a different one). On the
+    // very first run for a given task — including a fresh mount right
+    // after a page refresh — leave `step` exactly as it was initialized
+    // above (either the sessionStorage-restored value, or the normal
+    // default if nothing was stored). Without this guard, this effect
+    // would immediately overwrite a just-restored step back to 'preview'
+    // on every mount.
+    const isTaskSwitch = prevFileIdRef.current !== null && prevFileIdRef.current !== task?.fileId;
+    prevFileIdRef.current = task?.fileId;
+    if (isTaskSwitch) {
+      setStep(reviewMode ? 'reviewPreview' : 'preview');
+    }
+
     // Reset the preview-image step for the new task. If re-opening a task
     // that already has a saved draft (e.g. resubmitting after rejection),
     // its previously-uploaded cover image is restored below once the
     // draft loads — this is just the clean-slate default.
-    setStep(reviewMode ? 'reviewPreview' : 'preview');
     setManualPreviewFile(null);
     setManualPreviewLocalUrl((prevUrl) => {
       if (prevUrl && prevUrl.startsWith('blob:')) URL.revokeObjectURL(prevUrl);
@@ -785,6 +870,10 @@ export default function TemplateSchemaEditorModal({
   }, [updateField]);
 
   // ── Save ──────────────────────────────────────────────────────────────────
+  // submitForReview=false is now used ONLY by the "Review" button, which
+  // saves the draft and opens the draftReview summary overlay.
+  // submitForReview=true is used ONLY from inside that overlay's "Continue
+  // & submit metadata" button — that's the single, final submit action.
   const handleSave = async (submitForReview = false) => {
     // A preview image is required (contributor mode only — reviewMode has
     // nothing to upload, it's just checking what's already there). Either
@@ -801,7 +890,7 @@ export default function TemplateSchemaEditorModal({
       // Upload now, at save time — not when the file was picked. If a
       // previous save already uploaded this exact file, manualPreviewFile
       // has been cleared and manualPreviewUrl is reused as-is, so clicking
-      // Submit right after Save draft doesn't re-upload.
+      // Submit right after Review doesn't re-upload.
       let uploadedPreviewUrl = manualPreviewUrl;
       if (!reviewMode && manualPreviewFile) {
         setIsUploadingPreview(true);
@@ -840,6 +929,11 @@ export default function TemplateSchemaEditorModal({
       setSaveMessage(submitForReview ? 'Submitted for admin approval.' : 'Schema draft saved.');
       if (submitForReview) {
         setDraftReview(null);
+        // Submission is terminal for this task's flow — clear the
+        // remembered step so a later re-open (e.g. resubmission after a
+        // rejection) starts fresh instead of jumping straight to a stale
+        // mid-review screen.
+        clearStoredStep(task?.fileId);
       } else {
         setDraftReview({ ...schemaDraft }); // show the complete metadata on screen before it goes to approval
       }
@@ -857,6 +951,7 @@ export default function TemplateSchemaEditorModal({
     setReviewMessage('');
     try {
       await onApprove(task);
+      clearStoredStep(task?.fileId);
     } catch (err) {
       setReviewMessage('Failed to approve: ' + err.message);
       setReviewActing(null);
@@ -869,11 +964,19 @@ export default function TemplateSchemaEditorModal({
     setReviewMessage('');
     try {
       await onReject(task, rejectReason.trim());
+      clearStoredStep(task?.fileId);
     } catch (err) {
       setReviewMessage('Failed to reject: ' + err.message);
       setReviewActing(null);
     }
   };
+
+  // ── Close: clear the remembered step so a stale mid-flow screen never
+  // lingers for a task the reviewer deliberately walked away from ────────
+  const handleClose = useCallback(() => {
+    clearStoredStep(task?.fileId);
+    onClose?.();
+  }, [task?.fileId, onClose]);
 
   // The metadata-editing canvas always shows the auto-generated slide
   // render — the manual cover image chosen in the earlier Preview Image
@@ -903,7 +1006,7 @@ export default function TemplateSchemaEditorModal({
       className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-white overflow-y-auto p-6"
     >
       <button
-        onClick={onClose}
+        onClick={handleClose}
         className="absolute top-5 left-5 z-20 flex items-center gap-1.5 pl-2.5 pr-4 py-2 bg-white border border-slate-200 text-slate-700 hover:border-indigo-400 rounded-full shadow-sm transition-all active:scale-95"
       >
         <ArrowLeft className="w-4 h-4" />
@@ -983,7 +1086,7 @@ export default function TemplateSchemaEditorModal({
       className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-white overflow-y-auto p-6"
     >
       <button
-        onClick={onClose}
+        onClick={handleClose}
         className="absolute top-5 left-5 z-20 flex items-center gap-1.5 pl-2.5 pr-4 py-2 bg-white border border-slate-200 text-slate-700 hover:border-indigo-400 rounded-full shadow-sm transition-all active:scale-95"
       >
         <ArrowLeft className="w-4 h-4" />
@@ -1239,7 +1342,7 @@ export default function TemplateSchemaEditorModal({
               </p>
             </div>
             <button
-              onClick={onClose}
+              onClick={handleClose}
               aria-label="Close"
               className="flex-shrink-0 w-8 h-8 flex items-center justify-center rounded-full text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors"
             >
@@ -1574,7 +1677,10 @@ const isSelected = activeStyleChip[ph] === key;
             )}
           </div>
 
-          {/* Sticky footer — always reachable, no scrolling required */}
+          {/* Sticky footer — always reachable, no scrolling required.
+              Contributor mode now shows ONLY "Review" — that saves the
+              draft and opens the read-only summary overlay below, which is
+              the single path to actually submitting for approval. */}
           <div className="flex-shrink-0 px-6 md:px-8 py-4 border-t border-slate-200 bg-white space-y-2">
             {reviewMode ? (
               <>
@@ -1635,17 +1741,10 @@ const isSelected = activeStyleChip[ph] === key;
                   <button
                     disabled={isSaving || isDetecting}
                     onClick={() => handleSave(false)}
-                    className="flex-1 flex items-center justify-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-3 rounded-xl font-semibold text-sm transition-all disabled:opacity-50"
-                  >
-                    <Save className="w-4 h-4" />
-                    Save draft
-                  </button>
-                  <button
-                    disabled={isSaving || isDetecting}
-                    onClick={() => handleSave(true)}
                     className="flex-1 flex items-center justify-center gap-2 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white px-4 py-3 rounded-xl font-semibold text-sm transition-all disabled:opacity-50"
                   >
-                    Submit for approval
+                    <Save className="w-4 h-4" />
+                    {isSaving ? 'Saving...' : 'Review'}
                   </button>
                 </div>
               </>
@@ -1655,7 +1754,9 @@ const isSelected = activeStyleChip[ph] === key;
       </div>
 
       {/* ── Draft review overlay: shows the complete saved metadata once,
-          before the reviewer sends it on for approval ─────────────────── */}
+          before the reviewer sends it on for approval. This is now the
+          ONLY place a schema can actually be submitted from — exactly two
+          options: go back and keep editing, or continue and submit. ─────── */}
       {draftReview && (
         <motion.div
           initial={{ opacity: 0 }}
@@ -1715,7 +1816,7 @@ const isSelected = activeStyleChip[ph] === key;
                 onClick={() => handleSave(true)}
                 className="flex-1 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-400 hover:to-purple-500 text-white px-4 py-3 rounded-xl font-semibold text-sm transition-all disabled:opacity-50"
               >
-                Confirm &amp; submit for approval
+                {isSaving ? 'Submitting...' : 'Continue & submit metadata'}
               </button>
             </div>
           </div>

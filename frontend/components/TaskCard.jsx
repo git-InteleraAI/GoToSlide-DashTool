@@ -7,6 +7,13 @@
 // than window.confirm() — native browser confirm dialogs always dock to
 // the top of the viewport and can't be repositioned.
 //
+// Copy fix: step 2 previously read "replacing the content with {{tokens}}",
+// which reads as if the original text gets swapped out for literal braces.
+// What actually happens is the existing text is WRAPPED in {{ }} — nothing
+// is deleted or retyped. Reworded with an explicit before/after example
+// (Title Here -> {{Title Here}}) so it's unambiguous to every contributor,
+// not just the ones who already know the convention.
+//
 // Visibility rules unchanged:
 //   Assigned  -> Placeholderize PPT + Extract Metadata + Submit
 //   Rejected  -> same three + admin feedback shown
@@ -150,8 +157,12 @@ export default function TaskCard({ task, onSubmitted, onError, onExtractMetadata
             <ol className="mt-3 space-y-2 text-sm text-[#334155] list-decimal list-inside">
               <li>Download the PPT as an image first — this becomes the template's preview image later.</li>
               <li>
-                Then start placeholderizing (replacing the content with{" "}
-                <code className="text-xs bg-[#F1F5F9] px-1 py-0.5 rounded">{"{{tokens}}"}</code>).
+                Then start placeholderizing — wrap the existing text of each field in double curly
+                braces, e.g. turn{" "}
+                <code className="text-xs bg-[#F1F5F9] px-1 py-0.5 rounded">Title Here</code>{" "}
+                into{" "}
+                <code className="text-xs bg-[#F1F5F9] px-1 py-0.5 rounded">{"{{Title Here}}"}</code>.
+                Keep the original words, just add the braces around them.
               </li>
             </ol>
 

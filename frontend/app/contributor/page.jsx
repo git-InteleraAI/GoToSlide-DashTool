@@ -1,11 +1,23 @@
 // MODIFIED: frontend/app/contributor/page.jsx
 // Toned stat cards + gradient count pill, name utils moved to lib/nameUtils.
-// Everything else identical to the previous version.
+//
+// Added: URL-synced metadata modal (?task=<fileId>) so refreshing while the
+// Extract Metadata editor is open restores it instead of falling back to
+// the dashboard.
+//
+// Fixed: that restore used to happen AFTER `fetchMyTasks()` resolved, so on
+// every refresh the full dashboard (stat cards + task list) rendered and
+// was visible for a beat before the modal reopened — a visible "flash of
+// main" between reload and the modal coming back. Fixed by reading ?task=
+// synchronously on mount (before the first paint, no need to wait on
+// tasks) and holding the dashboard back behind a lightweight full-page
+// loader for as long as a restore is pending — so the dashboard is simply
+// never rendered while we're about to cover it with the modal anyway.
 
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ChevronDown, LogOut, ListTodo, Clock3, Eye, CheckCircle2,
   Inbox, RefreshCw, Sparkles,
@@ -19,8 +31,28 @@ import Toast from "@/components/Toast";
 import { StatSkeleton, RowSkeleton } from "@/components/Skeleton";
 import TemplateSchemaEditorModal from "@/components/TemplateSchemaEditorModal";
 
+// ── Blank, shapeless loading screen ─────────────────────────────────────
+// Used both for the pre-auth gate and the pending-task-restore gate.
+// Deliberately does NOT reuse the dashboard's StatSkeleton/RowSkeleton —
+// those are shaped like stat cards and task rows, so even as placeholders
+// they read as "the dashboard" for the split second they're on screen.
+// This is just a centered spinner on a blank background: nothing here
+// resembles any real screen, so there's nothing for the eye to register
+// as a flash of the wrong page.
+function FullScreenLoader() {
+  return (
+    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-white">
+      <svg className="animate-spin h-6 w-6 text-indigo-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+      </svg>
+    </div>
+  );
+}
+
 export default function ContributorDashboard() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { user, role, ready, signOut } = useAuth();
 
   const [tasks, setTasks] = useState([]);
@@ -34,6 +66,25 @@ export default function ContributorDashboard() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef(null);
+
+  // ── No-flash task restore ─────────────────────────────────────────────
+  // IMPORTANT: this reads from the `searchParams` hook, NOT
+  // `window.location`. Next.js server-renders this page's first HTML using
+  // the actual request URL, and `useSearchParams()` reflects that same URL
+  // on both the server render and the client hydration — so this value is
+  // identical on both passes. Reading `window.location.search` instead
+  // would return `undefined`/false during the server render (no `window`
+  // there) and then flip to the real value once the client hydrates,
+  // which is a classic hydration mismatch: React paints the server's
+  // "no restore pending" version (the full dashboard) first, THEN
+  // reconciles to the client's "restore pending" version (blank loader),
+  // THEN the modal — i.e. exactly the dashboard-then-blank double-flash
+  // being reported. Sourcing it from `searchParams` instead means the very
+  // first HTML the browser ever paints already reflects the correct
+  // gated state, so there's nothing to swap.
+  const pendingTaskRestore = !!searchParams.get("task");
+  const [taskRestoreDone, setTaskRestoreDone] = useState(() => !pendingTaskRestore);
+  const restoreAttemptedRef = useRef(false);
 
   const authorized = ready && user && role && role !== "admin";
 
@@ -75,6 +126,44 @@ export default function ContributorDashboard() {
     if (authorized) loadTasks();
   }, [authorized, loadTasks]);
 
+  // ── Open/close the metadata editor, keeping the URL in sync ─────────────
+  // Opening writes ?task=<fileId> so a hard refresh can find its way back
+  // to this exact task. Closing strips it back out.
+  const openSchemaEditor = useCallback((task) => {
+    setSchemaTask(task);
+    const params = new URLSearchParams(window.location.search);
+    params.set("task", task.fileId);
+    router.replace(`/contributor?${params.toString()}`, { scroll: false });
+  }, [router]);
+
+  const closeSchemaEditor = useCallback(() => {
+    setSchemaTask(null);
+    const params = new URLSearchParams(window.location.search);
+    params.delete("task");
+    const qs = params.toString();
+    router.replace(qs ? `/contributor?${qs}` : "/contributor", { scroll: false });
+  }, [router]);
+
+  // ── Restore the open task from the URL after a refresh ───────────────────
+  // Runs once, as soon as tasks have actually loaded (so we have something
+  // to match the ?task= id against). Whether or not a match is found, this
+  // is what flips `taskRestoreDone` — that's the signal that lets the
+  // dashboard render for the first time (see the render gate below), so a
+  // "not found" case falls through to the normal dashboard exactly once,
+  // rather than ever showing it and then covering it with the modal.
+  useEffect(() => {
+    if (!pendingTaskRestore || restoreAttemptedRef.current) return;
+    if (loading || tasks.length === 0) return;
+
+    const taskIdFromUrl = searchParams.get("task");
+    if (taskIdFromUrl) {
+      const match = tasks.find((t) => t.fileId === taskIdFromUrl);
+      if (match) setSchemaTask(match);
+    }
+    restoreAttemptedRef.current = true;
+    setTaskRestoreDone(true);
+  }, [pendingTaskRestore, loading, tasks, searchParams]);
+
   const handleRequestTask = async () => {
     setRequesting(true);
     const result = await requestTask();
@@ -92,12 +181,58 @@ export default function ContributorDashboard() {
   const filteredTasks = filter === "All" ? tasks : tasks.filter((t) => t.submissionStatus === filter);
 
   if (!authorized) {
+    // Same blank loader as the task-restore gate below — deliberately NOT
+    // the dashboard skeleton. See FullScreenLoader for why.
+    return <FullScreenLoader />;
+  }
+
+  // ── Render gate: hold the dashboard back while a task restore is pending ──
+  // While ?task= is in the URL and we haven't yet resolved whether that
+  // task exists, render a plain blank/spinner screen — NOT the dashboard,
+  // not even a skeleton shaped like the dashboard. A skeleton with stat
+  // cards and rows is still recognizably "the dashboard" for a frame,
+  // which reads as the same flash we're trying to kill. This loader is
+  // intentionally shapeless so there's nothing dashboard-like to flash.
+  // The modal renders independently below (its own portal + full-viewport
+  // overlay) the instant `schemaTask` is set, so the sequence the user
+  // actually sees is: blank loader -> modal. Never: dashboard -> modal.
+  if (pendingTaskRestore && !taskRestoreDone) {
+    return <FullScreenLoader />;
+  }
+
+  // ── While the metadata modal is open, render ONLY the modal ─────────────
+  // Previously the dashboard (stat cards + task list) stayed mounted
+  // underneath the modal at all times. That's invisible in the common
+  // case because the modal is opaque and covers the viewport — but the
+  // modal fades in with framer-motion (opacity 0 -> 1 over ~0.2–0.3s), and
+  // for that brief window it's translucent. Right after a restore, the
+  // dashboard mounts fully-loaded (stat cards, task rows) at the exact
+  // same instant the modal starts that fade — so the dashboard is
+  // genuinely visible through the modal for a couple of frames. That's
+  // the second flash being reported, distinct from the earlier hydration
+  // one.
+  //
+  // Fix: don't give the modal anything to reveal. Skip the dashboard
+  // entirely whenever a task is open — same behavior a user actually
+  // wants anyway (the dashboard has no reason to be mounted while a
+  // full-screen modal sits on top of it).
+  if (schemaTask) {
     return (
-      <main className="max-w-5xl mx-auto px-6 py-10">
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-16">
-          <StatSkeleton /><StatSkeleton /><StatSkeleton /><StatSkeleton />
-        </div>
-      </main>
+      <>
+        <TemplateSchemaEditorModal
+          task={schemaTask}
+          onClose={closeSchemaEditor}
+          onSaveSchema={async (task, payload, submitForReview) => {
+            const r = await saveSchemaDraft(task.fileId, payload, submitForReview);
+            if (!r.success) throw new Error(r.error || "Save failed");
+            if (submitForReview) {
+              closeSchemaEditor();
+              setToast({ type: "success", message: "Schema submitted for approval" });
+            }
+          }}
+        />
+        <Toast toast={toast} onClose={() => setToast(null)} />
+      </>
     );
   }
 
@@ -262,27 +397,12 @@ export default function ContributorDashboard() {
                   task={task}
                   onSubmitted={() => loadTasks(true)}
                   onError={(m) => setToast({ type: "error", message: m })}
-                  onExtractMetadata={(t) => setSchemaTask(t)}
+                  onExtractMetadata={(t) => openSchemaEditor(t)}
                 />
               ))}
             </div>
           )}
         </>
-      )}
-
-      {schemaTask && (
-        <TemplateSchemaEditorModal
-          task={schemaTask}
-          onClose={() => setSchemaTask(null)}
-          onSaveSchema={async (task, payload, submitForReview) => {
-            const r = await saveSchemaDraft(task.fileId, payload, submitForReview);
-            if (!r.success) throw new Error(r.error || "Save failed");
-            if (submitForReview) {
-              setSchemaTask(null);
-              setToast({ type: "success", message: "Schema submitted for approval" });
-            }
-          }}
-        />
       )}
 
       <Toast toast={toast} onClose={() => setToast(null)} />
