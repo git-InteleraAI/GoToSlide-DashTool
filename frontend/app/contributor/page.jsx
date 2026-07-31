@@ -1,6 +1,11 @@
 import { Suspense } from "react";
 import ContributorClient from "./ContributorClient";
 
+// Avoid CSR-bailout prerender errors for client hooks (useSearchParams)
+// on some build environments (Vercel). The contributor dashboard is
+// user-specific and can be rendered dynamically at request time.
+export const dynamic = "force-dynamic";
+
 function FullScreenLoader() {
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-white">
