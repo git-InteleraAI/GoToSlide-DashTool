@@ -11,10 +11,18 @@
 //  - CORS origin matching now strips trailing slashes on both sides before
 //    comparing, so a stray "/" at the end of FRONTEND_URL in Render's env
 //    vars (or in the browser's Origin header) can't silently break every
-//    request. Root cause of the "blocked by CORS policy" error you hit —
-//    FRONTEND_URL was saved as ".../vercel.app/" with a trailing slash,
-//    which never equals the browser's Origin header (".../vercel.app",
-//    no slash) under exact string match.
+//    request.
+//  - NEW: CORS origin matching also auto-expands every configured origin
+//    into BOTH its "www." and non-"www." form. Root cause of the
+//    "Access to fetch ... has been blocked by CORS policy" error on
+//    https://www.annotate.gotoslide.com was that FRONTEND_URL in Render
+//    only listed one variant (e.g. "https://annotate.gotoslide.com",
+//    no www) while the browser's actual Origin header was
+//    "https://www.annotate.gotoslide.com" — under exact string match
+//    those are two different origins, full stop. Rather than depend on
+//    remembering to keep both variants in sync in Render's env var UI,
+//    withAndWithoutWWW() below derives both forms from whatever single
+//    URL you configure, so this can't silently regress again.
 
 const express = require("express");
 const cors = require("cors");
@@ -42,10 +50,35 @@ app.disable("x-powered-by");
 // so without this, an exact-match comparison would always fail.
 const stripTrailingSlash = (s) => s.replace(/\/+$/, "");
 
+// Given one origin string (e.g. "https://annotate.gotoslide.com"), returns
+// BOTH the "www." and non-"www." form of it, so a single entry in
+// FRONTEND_URL covers whichever one the browser actually sends. If the
+// string isn't a parseable absolute URL, it's returned as-is (unchanged
+// behavior — still gets exact-matched below).
+function withAndWithoutWWW(origin) {
+  const clean = stripTrailingSlash(origin);
+  try {
+    const url = new URL(clean);
+    const port = url.port ? `:${url.port}` : "";
+    const variants = new Set([clean]);
+    if (url.hostname.startsWith("www.")) {
+      variants.add(`${url.protocol}//${url.hostname.slice(4)}${port}`);
+    } else {
+      variants.add(`${url.protocol}//www.${url.hostname}${port}`);
+    }
+    return [...variants];
+  } catch {
+    // Not a parseable URL (e.g. "localhost:3000" without a scheme) — leave
+    // it untouched rather than throwing during startup.
+    return [clean];
+  }
+}
+
 const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:3000")
   .split(",")
-  .map((s) => stripTrailingSlash(s.trim()))
-  .filter(Boolean);
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .flatMap(withAndWithoutWWW);
 
 app.use(
   cors({
