@@ -81,6 +81,18 @@ import { detectPlaceholders as apiDetectPlaceholders, generateTaskPreview, fetch
 //   - The saved step is cleared once a schema is actually submitted, and
 //     whenever the modal is closed, so a stale mid-flow step never lingers
 //     for a task that's done or was abandoned.
+//
+// Title / Tags (new):
+//   - `title` and `tags` are real top-level columns on the destination row
+//     (e.g. public."Steps".title / .tags) — NOT part of the `schema` jsonb
+//     blob that `placeholders` lives in. They're captured on Screen 1
+//     (the same screen as the preview image, since all three describe the
+//     template as a whole rather than any one placeholder) and sent as
+//     top-level fields on the handleSave payload (`payload.title`,
+//     `payload.tags`), the same way `previewImage.url` is already sent
+//     top-level rather than nested inside `placeholders`. Whatever consumes
+//     onSaveSchema's payload is responsible for writing these to the
+//     `title` / `tags` columns directly.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const MAX_FONT_SIZE = 20;
@@ -440,14 +452,32 @@ export default function TemplateSchemaEditorModal({
   const [isUploadingPreview, setIsUploadingPreview] = useState(false);
   const [previewUploadError, setPreviewUploadError] = useState('');
 
+  // ── Template title / tags ──────────────────────────────────────────────
+  // These map to real top-level columns on the destination row (e.g.
+  // public."Steps".title / .tags) — NOT part of the `schema` jsonb blob
+  // that `placeholders` lives in. Captured on the same screen as the
+  // preview image since all three describe the template as a whole.
+  //   templateTitle  -> plain string, goes to the `title` column
+  //   templateTags   -> array of strings in UI state; handleSave sends the
+  //                     array as-is on the payload (`payload.tags`) — if
+  //                     your `tags` column is a comma-separated text
+  //                     column rather than an array/jsonb column, join it
+  //                     with ', ' wherever the payload is actually written
+  //                     to Supabase.
+  const [templateTitle, setTemplateTitle] = useState('');
+  const [templateTags, setTemplateTags] = useState([]);
+  const [tagInputValue, setTagInputValue] = useState('');
+
   // ── Contributor / admin flow step ─────────────────────────────────────
   // 'preview'       -> contributor's own screen: choose/upload the cover
   //                    image shown on the website's template gallery (the
   //                    image a user clicks to open the fill-in-content
-  //                    flow). Not part of the placeholder/metadata schema.
+  //                    flow), plus the template's title and tags. Not part
+  //                    of the placeholder/metadata schema.
   // 'reviewPreview' -> admin-only: read-only view of the contributor's
-  //                    already-uploaded cover image, shown before
-  //                    slide+metadata — mirrors 'preview' but nothing to pick.
+  //                    already-uploaded cover image (+ title/tags), shown
+  //                    before slide+metadata — mirrors 'preview' but
+  //                    nothing to pick.
   // 'metadata'      -> the existing two-column placeholder editor.
   //
   // Initialized from sessionStorage (per task.fileId) so a hard refresh
@@ -566,6 +596,12 @@ export default function TemplateSchemaEditorModal({
     setIsUploadingPreview(false);
     setPreviewUploadError('');
 
+    // Reset title/tags for the new task — restored below from the saved
+    // draft, if any, once fetchSchemaDraft resolves.
+    setTemplateTitle('');
+    setTemplateTags([]);
+    setTagInputValue('');
+
     if (!task?.fileId) return;
 
     let cancelled = false;
@@ -604,6 +640,22 @@ export default function TemplateSchemaEditorModal({
           if (schemaObj?.previewImage?.url) {
             setManualPreviewUrl(schemaObj.previewImage.url);
             setManualPreviewLocalUrl(schemaObj.previewImage.url);
+          }
+
+          // Restore title/tags — these are real columns on the row, so
+          // fetchSchemaDraft may return them either at the top level of
+          // `draft` (if the backend selects the whole row) or nested in
+          // schemaObj (if it only round-trips through the jsonb blob).
+          // Check both so this works either way your API is wired.
+          const existingTitle = draft?.title ?? schemaObj?.title;
+          if (existingTitle) setTemplateTitle(existingTitle);
+
+          const existingTags = draft?.tags ?? schemaObj?.tags;
+          if (existingTags) {
+            const tagsArray = Array.isArray(existingTags)
+              ? existingTags
+              : String(existingTags).split(',').map((t) => t.trim()).filter(Boolean);
+            setTemplateTags(tagsArray);
           }
         }
       } catch (e) {
@@ -806,6 +858,22 @@ export default function TemplateSchemaEditorModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // ── Tags: add/remove ──────────────────────────────────────────────────
+  // Tags are collected as a simple string array in UI state. Enter or a
+  // trailing comma commits the current input as a tag chip; duplicates are
+  // silently ignored rather than erroring, since a QA reviewer retyping a
+  // tag they already added shouldn't be treated as a mistake.
+  const addTag = useCallback(() => {
+    const trimmed = tagInputValue.trim();
+    if (!trimmed) return;
+    setTemplateTags((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+    setTagInputValue('');
+  }, [tagInputValue]);
+
+  const removeTag = useCallback((tag) => {
+    setTemplateTags((prev) => prev.filter((t) => t !== tag));
+  }, []);
+
   // ── Canvas-based pixel sampling ──────────────────────────────────────────
   const ensureCanvas = useCallback(async (src) => {
     if (canvasCacheRef.current[src]) return canvasCacheRef.current[src];
@@ -883,6 +951,11 @@ export default function TemplateSchemaEditorModal({
       setSaveMessage('Add a preview image before saving.');
       return;
     }
+    // A title is required too — same reasoning, contributor-only.
+    if (!reviewMode && !templateTitle.trim()) {
+      setSaveMessage('Add a title before saving.');
+      return;
+    }
 
     setIsSaving(true);
     setSaveMessage('');
@@ -920,6 +993,15 @@ export default function TemplateSchemaEditorModal({
           source: 'manual',
           url: reviewMode ? null : uploadedPreviewUrl,
         },
+        // Top-level fields — these map to the `title` / `tags` COLUMNS on
+        // the destination row (not the `schema` jsonb blob), same pattern
+        // as previewImage.url mapping to `preview_image`. Whatever
+        // onSaveSchema does with this payload should write payload.title
+        // and payload.tags straight to those columns. `tags` is sent as an
+        // array; join it into a comma-separated string at the call site if
+        // your `tags` column is plain text rather than an array/jsonb.
+        title: reviewMode ? null : templateTitle.trim(),
+        tags: reviewMode ? null : templateTags,
       };
       if (onSaveSchema) {
         await onSaveSchema(task, payload, submitForReview);
@@ -987,17 +1069,20 @@ export default function TemplateSchemaEditorModal({
   const placeholderCount = detectedPlaceholders.length;
 
   // Ready to continue once an image is staged (freshly picked) or was
-  // already uploaded on a previous visit to this task (draft restore) —
-  // the actual upload itself doesn't happen until Save/Submit.
-  const previewContinueReady = !!manualPreviewFile || !!manualPreviewUrl;
+  // already uploaded on a previous visit to this task (draft restore), AND
+  // a title has been entered — the actual upload itself doesn't happen
+  // until Save/Submit.
+  const previewContinueReady = (!!manualPreviewFile || !!manualPreviewUrl) && templateTitle.trim().length > 0;
 
   if (!mounted) return null;
 
-  // ── Screen 1 (contributor only): choose the cover / preview image ───────
-  // This is the image shown on the website's template gallery — what a
-  // user clicks to open the fill-in-content flow. It is deliberately its
-  // own screen, separate from the placeholder/metadata editor below, since
-  // it's a different concern (a cover photo, not schema data).
+  // ── Screen 1 (contributor only): choose the cover / preview image,
+  // title, and tags ─────────────────────────────────────────────────────
+  // This is the image, title, and tags shown on the website's template
+  // gallery — what a user sees/clicks to open the fill-in-content flow.
+  // It is deliberately its own screen, separate from the placeholder/
+  // metadata editor below, since these describe the template as a whole
+  // rather than any one placeholder.
   const previewStepContent = (
     <motion.div
       initial={{ opacity: 0 }}
@@ -1056,6 +1141,64 @@ export default function TemplateSchemaEditorModal({
           )}
         </div>
 
+        {/* ── Title ──────────────────────────────────────────────────── */}
+        <div className="mt-6">
+          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5 block">
+            Template title
+          </label>
+          <input
+            type="text"
+            value={templateTitle}
+            onChange={(e) => setTemplateTitle(e.target.value)}
+            placeholder="e.g. Modern SaaS Pitch Deck"
+            className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2.5 text-sm text-slate-700 outline-none focus:ring-1 focus:ring-indigo-500"
+          />
+        </div>
+
+        {/* ── Tags ───────────────────────────────────────────────────── */}
+        <div className="mt-4">
+          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5 block">
+            Tags
+          </label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={tagInputValue}
+              onChange={(e) => setTagInputValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ',') {
+                  e.preventDefault();
+                  addTag();
+                }
+              }}
+              placeholder="Type a tag, press Enter"
+              className="flex-1 bg-white border border-slate-200 rounded-lg px-3 py-2.5 text-sm text-slate-700 outline-none focus:ring-1 focus:ring-indigo-500"
+            />
+            <button
+              type="button"
+              onClick={addTag}
+              className="px-3 py-2.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition-all"
+            >
+              Add
+            </button>
+          </div>
+          {templateTags.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mt-2">
+              {templateTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-medium"
+                >
+                  {tag}
+                  <button type="button" onClick={() => removeTag(tag)} className="hover:text-indigo-900">
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
         <button
           type="button"
           disabled={!previewContinueReady}
@@ -1072,12 +1215,15 @@ export default function TemplateSchemaEditorModal({
     return createPortal(previewStepContent, document.body);
   }
 
-  // ── Screen 1 (admin only): review the contributor's uploaded cover ──────
+  // ── Screen 1 (admin only): review the contributor's uploaded cover,
+  // title, and tags ─────────────────────────────────────────────────────
   // Read-only mirror of the contributor's own preview step. The image (if
-  // any) is already sitting in manualPreviewLocalUrl — restored by the same
+  // any) is already sitting in manualPreviewLocalUrl, and title/tags in
+  // templateTitle/templateTags — all restored by the same
   // fetchSchemaDraft() call in the detect effect above, no extra API call
   // needed here. isDetecting doubles as the loading flag since that effect
-  // fetches the draft (and its previewImage) before running detection.
+  // fetches the draft (and its previewImage/title/tags) before running
+  // detection.
   const reviewPreviewStepContent = (
     <motion.div
       initial={{ opacity: 0 }}
@@ -1122,6 +1268,25 @@ export default function TemplateSchemaEditorModal({
                 ? `Couldn't check for a submitted preview image (${draftFetchError}).`
                 : 'No preview image was submitted for this template.'}
             </p>
+          </div>
+        )}
+
+        {!isDetecting && templateTitle && (
+          <div className="mt-4">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Title</p>
+            <p className="text-sm text-slate-800">{templateTitle}</p>
+          </div>
+        )}
+        {!isDetecting && templateTags.length > 0 && (
+          <div className="mt-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Tags</p>
+            <div className="flex flex-wrap gap-1.5">
+              {templateTags.map((tag) => (
+                <span key={tag} className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-medium">
+                  {tag}
+                </span>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1773,6 +1938,24 @@ const isSelected = activeStyleChip[ph] === key;
             </div>
 
             <div className="modal-sidebar flex-grow overflow-y-auto px-6 py-5 space-y-4">
+              {(templateTitle || templateTags.length > 0) && (
+                <div className="rounded-xl border border-slate-200 p-4">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Title</p>
+                  <p className="text-sm font-semibold text-slate-800">{templateTitle || 'Not set'}</p>
+                  {templateTags.length > 0 && (
+                    <>
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mt-3 mb-1">Tags</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {templateTags.map((tag) => (
+                          <span key={tag} className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-medium">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
               {Object.entries(draftReview).map(([ph, meta]) => {
                 const styles = [meta.is_bold && 'Bold', meta.is_italic && 'Italic', meta.is_underline && 'Underline'].filter(Boolean);
                 const testedStyles = Object.entries(meta.tested_styles || {}).filter(([, v]) => v).map(([k]) => k);
