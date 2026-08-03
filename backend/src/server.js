@@ -50,10 +50,13 @@ const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:3000")
 app.use(
   cors({
     origin: (origin, cb) => {
+      console.log("CORS check - origin:", origin);
+      console.log("CORS allowedOrigins:", allowedOrigins);
       if (!origin) return cb(null, true);
       const normalized = stripTrailingSlash(origin);
       if (allowedOrigins.includes(normalized)) return cb(null, true);
-      cb(new Error("Not allowed by CORS"));
+      console.warn("CORS blocked origin:", normalized);
+      cb(new Error(`Not allowed by CORS: ${normalized}`));
     },
     methods: ["GET", "POST"],
     allowedHeaders: ["Content-Type", "Authorization"],
