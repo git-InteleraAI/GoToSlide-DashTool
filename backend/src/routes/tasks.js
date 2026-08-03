@@ -20,9 +20,20 @@
 // that driveFiles.js never actually exported (it only exports
 // ensureLocalTemplate/extractDriveId) — another sign this path was never
 // exercised.
+//
+// MODIFIED (latency fix): POST /request used to call invalidateSheetCache()
+// after assigning a task, which forced the frontend's follow-up /mine call
+// into a second live Google Sheets round trip before the UI could update —
+// two slow external calls back to back on every "Request Task" click. Now
+// it patches the in-memory cache directly with the columns we already know
+// changed (assignedTo/assignedAt/submissionStatus) and returns the newly
+// assigned task inline in the response, so the frontend can update its UI
+// immediately with zero extra round trips. Falls back to the old
+// invalidate-and-refetch behavior only if the cache was cold or the Apps
+// Script response didn't include a fileId to patch.
 
 const express = require("express");
-const { readSheetRows, invalidateSheetCache } = require("../config/sheetData");
+const { readSheetRows, invalidateSheetCache, patchCachedRow } = require("../config/sheetData");
 const router = express.Router();
 
 const APPS_SCRIPT_BASE = process.env.APPS_SCRIPT_URL;
@@ -70,8 +81,33 @@ router.post("/request", async (req, res, next) => {
     const email = req.user.email;
     const url = `${APPS_SCRIPT_BASE}?secret=${SECRET}&action=requestTask&email=${encodeURIComponent(email)}`;
     const result = await (await fetch(url)).json();
-    invalidateSheetCache();
-    res.json(result);
+
+    if (!result.success) {
+      return res.json(result);
+    }
+
+    // Patch the cache in place with the columns we already know changed,
+    // instead of invalidating it — this is what lets /mine respond
+    // instantly right after this call rather than blocking on a second
+    // live Sheets read. Requires Apps Script's requestTask response to
+    // include the fileId it just assigned; if it doesn't (or the cache
+    // happened to be cold), fall back to the old hard-invalidate so we
+    // never risk serving stale/wrong data.
+    let assignedTask = null;
+    if (result.fileId) {
+      const patchedRow = patchCachedRow(result.fileId, {
+        8: email,
+        9: new Date().toISOString(),
+        10: "Assigned",
+      });
+      if (patchedRow) assignedTask = mapTask(patchedRow);
+    }
+
+    if (!assignedTask) {
+      invalidateSheetCache();
+    }
+
+    res.json({ ...result, task: assignedTask });
   } catch (err) {
     next(err);
   }
